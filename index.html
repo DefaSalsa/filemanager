@@ -370,6 +370,15 @@ async function task(fn) {
   finally { hideBusy(); await refresh(); }
 }
 
+/* SHA yang dipakai Git untuk isi file, supaya bisa dibandingkan dengan repo tanpa unduh ulang */
+async function gitBlobSha(u8) {
+  const head = te.encode(`blob ${u8.length}\0`);
+  const all = new Uint8Array(head.length + u8.length);
+  all.set(head); all.set(u8, head.length);
+  const buf = await crypto.subtle.digest('SHA-1', all);
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
 /* ---------- actions ---------- */
 async function download(items) {
   await task(async () => {
@@ -398,13 +407,15 @@ async function compress(items) {
 async function extractInto(zipBytes, map) {
   const zip = await JSZip.loadAsync(zipBytes);
   const list = Object.values(zip.files).filter(f => !f.dir);
-  let i = 0;
+  let i = 0, same = 0;
   for (const f of list) {
     const target = join(cwd, f.name);
     setBusy(`Mengekstrak ${++i}/${list.length}: ${f.name}`);
-    await putFile(target, await f.async('uint8array'), `Extract ${f.name}`, map[target]);
+    const bytes = await f.async('uint8array');
+    if (map[target] && await gitBlobSha(bytes) === map[target]) { same++; continue; }
+    await putFile(target, bytes, `Extract ${f.name}`, map[target]);
   }
-  return list.length;
+  return { total: list.length, same };
 }
 
 async function extract(items) {
@@ -413,11 +424,13 @@ async function extract(items) {
   await task(async () => {
     const tree = await getTree();
     const map = Object.fromEntries(tree.map(b => [b.path, b.sha]));
+    let total = 0, same = 0;
     for (const z of zips) {
       setBusy(`Membaca ${z.name}…`);
-      await extractInto(await blobBytes(z.sha), map);
+      const r = await extractInto(await blobBytes(z.sha), map);
+      total += r.total; same += r.same;
     }
-    toast('Ekstrak selesai', 'ok');
+    toast(`${total - same} file diekstrak, ${same} sama persis dilewati`, 'ok');
   });
 }
 
@@ -473,14 +486,16 @@ async function newFolder() {
 async function uploadFiles(files) {
   if (!files.length) return;
   await task(async () => {
-    let i = 0;
+    let i = 0, same = 0;
     for (const f of files) {
       setBusy(`Mengunggah ${++i}/${files.length}: ${f.name}`);
       const p = join(cwd, f.name);
       const existing = entries.find(x => x.path === p && x.type === 'file');
-      await putFile(p, new Uint8Array(await f.arrayBuffer()), `Upload ${f.name}`, existing?.sha);
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      if (existing && await gitBlobSha(bytes) === existing.sha) { same++; continue; }
+      await putFile(p, bytes, `Upload ${f.name}`, existing?.sha);
     }
-    toast(`${files.length} file diunggah`, 'ok');
+    toast(`${files.length - same} file diunggah, ${same} sama persis dilewati`, 'ok');
   });
 }
 
@@ -626,14 +641,13 @@ async function transfer(items, mode) {
   }
   if (!plan.length) return toast('Tidak ada file untuk diproses (folder kosong)', 'info');
 
-  const clashes = plan.filter(p => existing.has(p.dst) && p.dst !== p.src);
-  if (clashes.length && !await confirmDlg(`${clashes.length} file di tujuan sudah ada dan akan ditimpa. Lanjutkan?`)) return;
-
   await task(async () => {
     let i = 0;
     for (const p of plan) {
       setBusy(`${isMove ? 'Memindahkan' : 'Menyalin'} ${++i}/${plan.length}…`);
-      await putFile(p.dst, await blobBytes(p.sha), `${isMove ? 'Move' : 'Copy'} ${p.src} -> ${p.dst}`, existing.get(p.dst));
+      // isi sama persis di tujuan: tidak perlu ditulis ulang
+      if (existing.get(p.dst) !== p.sha)
+        await putFile(p.dst, await blobBytes(p.sha), `${isMove ? 'Move' : 'Copy'} ${p.src} -> ${p.dst}`, existing.get(p.dst));
       if (isMove) await delFile(p.src, p.sha, `Move ${p.src} -> ${p.dst}`);
     }
     toast(`${plan.length} file ${isMove ? 'dipindah' : 'disalin'}`, 'ok');
